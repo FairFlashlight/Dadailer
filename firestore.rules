@@ -1,0 +1,317 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isChatMember(chatId) {
+      return signedIn() && request.auth.uid in
+        get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+    }
+    function profileExists(uid) {
+      return uid is string && exists(/databases/$(database)/documents/users/$(uid));
+    }
+    function validMembers(p) {
+      return p is list && p.size() >= 2 && p.size() <= 5 && p.toSet().size() == p.size()
+        && request.auth.uid in p && profileExists(p[0]) && profileExists(p[1])
+        && (p.size() < 3 || profileExists(p[2]))
+        && (p.size() < 4 || profileExists(p[3]))
+        && (p.size() < 5 || profileExists(p[4]));
+    }
+    function notBlocked(a, b) {
+      return !exists(/databases/$(database)/documents/users/$(a)/blocked/$(b))
+        && !exists(/databases/$(database)/documents/users/$(b)/blocked/$(a));
+    }
+    function isGroup(d) { return d.get('title','') != ''; }
+    function isOwner(d) { return signedIn() && isGroup(d) && request.auth.uid in d.participants && d.get('ownerId','') == request.auth.uid; }
+    function isAdmin(d) { return signedIn() && isGroup(d) && request.auth.uid in d.participants &&
+      (isOwner(d) || request.auth.uid in d.get('adminIds',[])); }
+    function canSend(chatId, kind) {
+      let d = get(/databases/$(database)/documents/chats/$(chatId)).data;
+      let p = d.participants;
+      return signedIn() && request.auth.uid in p &&
+        (isGroup(d) ? (isAdmin(d) || (d.get('allowText',true) &&
+          (!(kind in ['photo','video','circle','file']) || d.get('allowPhotos',true)) && (kind != 'voice' || d.get('allowVoice',true))))
+          : (p.size() != 2 || notBlocked(p[0], p[1])));
+    }
+    function canPin(d) {
+      return signedIn() && request.auth.uid in d.participants && (!isGroup(d) || isAdmin(d) || d.get('allowPins',true));
+    }
+    function validGroupMembers(p) {
+      return p is list && p.size() >= 1 && p.size() <= 5 && p.toSet().size() == p.size()
+        && request.auth.uid in p && profileExists(p[0])
+        && (p.size() < 2 || profileExists(p[1])) && (p.size() < 3 || profileExists(p[2]))
+        && (p.size() < 4 || profileExists(p[3])) && (p.size() < 5 || profileExists(p[4]));
+    }
+    function validGroup(d) {
+      let admins = d.get('adminIds',[]);
+      return validName(d.title) && d.ownerId is string && d.ownerId in d.participants
+        && admins is list && admins.size() <= 4 && admins.toSet().size() == admins.size()
+        && d.participants.hasAll(admins) && !(d.ownerId in admins)
+        && d.get('groupBio','') is string && d.get('groupBio','').size() <= 250
+        && (!d.keys().hasAny(['groupAvatar']) || (d.groupAvatar is bytes && d.groupAvatar.size() > 0 && d.groupAvatar.size() <= 40000))
+        && d.get('allowText',true) is bool && d.get('allowPhotos',true) is bool
+        && d.get('allowVoice',true) is bool && d.get('allowPins',true) is bool && d.get('allowInvites',false) is bool;
+    }
+    function validName(name) { return name is string && name.size() > 0 && name.size() <= 60; }
+    function validText(t) { return t is string && t.size() > 0 && t.size() <= 4000; }
+    // Новые поля необязательны, поэтому старые профили продолжают работать.
+    function validProfileDetails(d) {
+      return d.get('bio','') is string && d.get('bio','').size() <= 250
+        && (!d.keys().hasAny(['avatar']) ||
+          (d.avatar is bytes && d.avatar.size() > 0 && d.avatar.size() <= 40000));
+    }
+    function validAlbum(d, messageId) {
+      return !d.keys().hasAny(['albumId','albumIndex']) ||
+        (d.get('kind','text') == 'photo' && d.keys().hasAll(['albumId','albumIndex'])
+          && d.albumId is string && d.albumId.matches('^[A-Za-z0-9]{20}$')
+          && d.albumIndex is int && d.albumIndex >= 0 && d.albumIndex < 10
+          && messageId == d.albumId + '_' + ['00','01','02','03','04','05','06','07','08','09'][d.albumIndex]);
+    }
+    function validMessage(d, messageId) {
+      return d.keys().hasOnly(['senderId','text','createdAt','read','kind','media','reply','albumId','albumIndex','fileName','mimeType','fileSize','chunkCount','durationMs','thumbnail'])
+        && validAlbum(d, messageId)
+        && (!d.keys().hasAny(['thumbnail']) || validThumbnail(d))
+        && d.senderId == request.auth.uid && d.createdAt == request.time && d.read == false
+        && d.get('reply','') is string && d.get('reply','').size() <= 180
+        && ((d.get('kind','text') in ['file','video','circle'] && d.text == '' && !d.keys().hasAny(['media']) && validAttachment(d))
+          || (!d.keys().hasAny(['fileName','mimeType','fileSize','chunkCount','durationMs']) && ((d.get('kind','text') == 'text' && validText(d.text) && !d.keys().hasAny(['media']))
+          || (d.get('kind','text') in ['photo','voice'] && d.text == ''
+            && d.media is bytes && d.media.size() > 0 && d.media.size() <= 300000))));
+    }
+    function validThumbnail(d) {
+      return d.kind in ['video','circle'] && d.thumbnail is bytes
+        && d.thumbnail.size() > 0 && d.thumbnail.size() <= 40000;
+    }
+    // Файл разбит на документы до 500 000 байт; в сообщении метаданные и маленькая обложка.
+    function validAttachment(d) {
+      return d.fileName is string && d.fileName.size() > 0 && d.fileName.size() <= 180
+        && d.mimeType is string && d.mimeType.size() > 0 && d.mimeType.size() <= 100
+        && d.fileSize is int && d.fileSize > 0 && d.fileSize <= 10000000
+        && d.chunkCount is int && d.chunkCount >= 1 && d.chunkCount <= 20
+        && d.fileSize > (d.chunkCount - 1) * 500000 && d.fileSize <= d.chunkCount * 500000
+        && d.durationMs is int
+        && ((d.kind == 'file' && d.durationMs == 0)
+          || (d.kind == 'photo' && d.mimeType == 'image/jpeg' && d.fileSize <= 300000 && d.durationMs == 0)
+          || (d.kind == 'video' && d.mimeType.matches('^video/.+$') && d.durationMs > 0)
+          || (d.kind == 'circle' && d.mimeType.matches('^video/.+$') && d.fileSize <= 5000000 && d.durationMs > 0 && d.durationMs <= 30000)
+          || (d.kind == 'storyVideo' && d.mimeType.matches('^video/.+$') && d.fileSize <= 5000000 && d.durationMs > 0 && d.durationMs <= 15000));
+    }
+    function validChunk(d, parent, partId) {
+      return d.keys().hasOnly(['index','data']) && d.index is int && d.index >= 0
+        && d.index < parent.chunkCount && d.index < 20
+        && partId == ['00','01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19'][d.index]
+        && d.data is bytes && d.data.size() == (d.index == parent.chunkCount - 1 ? parent.fileSize - d.index * 500000 : 500000);
+    }
+    // Истории доступны зарегистрированным пользователям; после 24 часов медиа закрывается сервером.
+    match /stories/{storyId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.keys().hasOnly(['ownerId','kind','createdAt','fileName','mimeType','fileSize','chunkCount','durationMs'])
+        && request.resource.data.createdAt == request.time && request.resource.data.kind in ['photo','storyVideo']
+        && validAttachment(request.resource.data);
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.ownerId == request.auth.uid;
+      match /chunks/{partId} {
+        function storyPath() { return /databases/$(database)/documents/stories/$(storyId); }
+        allow get: if signedIn() && get(storyPath()).data.createdAt + duration.value(24, 'h') > request.time;
+        allow list: if false;
+        allow create: if signedIn() && !exists(storyPath()) && getAfter(storyPath()).data.ownerId == request.auth.uid
+          && getAfter(storyPath()).data.createdAt == request.time && validChunk(request.resource.data, getAfter(storyPath()).data, partId);
+        allow update: if false;
+        allow delete: if signedIn() && get(storyPath()).data.ownerId == request.auth.uid && !existsAfter(storyPath());
+      }
+    }
+    match /users/{userId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.auth.uid == userId
+        && request.resource.data.uid == userId
+        && request.resource.data.keys().hasOnly(['uid','username','displayName','createdAt'])
+        && request.resource.data.username is string
+        && request.resource.data.username.matches('^[a-z0-9_]{3,24}$')
+        && validName(request.resource.data.displayName)
+        && request.resource.data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == userId;
+      allow update: if signedIn() && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','bio','avatar','hideBio','hideAvatar'])
+        && validName(request.resource.data.displayName)
+        && validProfileDetails(request.resource.data)
+        && request.resource.data.get('hideBio',false) is bool
+        && request.resource.data.get('hideAvatar',false) is bool
+        && (!request.resource.data.get('hideBio',false) || !request.resource.data.keys().hasAny(['bio']))
+        && (!request.resource.data.get('hideAvatar',false) || !request.resource.data.keys().hasAny(['avatar']));
+      allow delete: if false;
+      match /private/{docId} {
+        allow read: if signedIn() && request.auth.uid == userId && docId == 'profile';
+        allow create, update: if signedIn() && request.auth.uid == userId && docId == 'profile'
+          && request.resource.data.keys().hasOnly(['bio','avatar']) && validProfileDetails(request.resource.data);
+        allow delete: if false;
+      }
+      match /blocked/{otherId} {
+        allow read: if signedIn() && request.auth.uid == userId;
+        allow create, update: if signedIn() && request.auth.uid == userId && otherId != userId
+          && profileExists(otherId) && request.resource.data.keys().hasOnly(['createdAt'])
+          && request.resource.data.createdAt == request.time;
+        allow delete: if signedIn() && request.auth.uid == userId;
+      }
+      // Личные настройки не доступны собеседникам, даже участникам того же чата.
+      match /chatPreferences/{chatId} {
+        allow read: if signedIn() && request.auth.uid == userId;
+        allow create, update: if signedIn() && request.auth.uid == userId && isChatMember(chatId)
+          && request.resource.data.keys().hasOnly(['archived','hiddenIds','removed','removedLastMessageId','clearedAt'])
+          && (!request.resource.data.keys().hasAny(['clearedAt']) || request.resource.data.clearedAt is timestamp)
+          && request.resource.data.get('removed',false) is bool
+          && request.resource.data.get('removedLastMessageId','') is string
+          && request.resource.data.get('removedLastMessageId','').size() <= 128
+          && request.resource.data.get('archived',false) is bool
+          && request.resource.data.get('hiddenIds',[]) is list
+          && request.resource.data.get('hiddenIds',[]).size() <= 5000;
+        allow delete: if false;
+      }
+    }
+    match /usernames/{username} {
+      allow get: if signedIn();
+      allow create: if signedIn() && username.matches('^[a-z0-9_]{3,24}$')
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
+      allow update, delete, list: if false;
+    }
+    // Вызовы: только участники личной переписки, SDP и история без медиа.
+    match /calls/{callId} {
+      function member() { return signedIn() && request.auth.uid in resource.data.participants; }
+      function validSdp(value) { return value is string && value.size() > 0 && value.size() <= 32000; }
+      function directChat(d) {
+        let c = get(/databases/$(database)/documents/chats/$(d.chatId)).data;
+        return !isGroup(c) && c.participants.size() == 2 && c.participants.hasAll(d.participants);
+      }
+      function openRing() { return resource.data.status == 'ringing' && request.time < resource.data.createdAt + duration.value(60, 's'); }
+      function unblocked() { return notBlocked(resource.data.callerId, resource.data.calleeId); }
+      allow get, list: if member();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['chatId','callerId','calleeId','participants','video','status','createdAt','offer','answer'])
+        && request.resource.data.chatId is string && request.resource.data.chatId.size() <= 128
+        && request.resource.data.callerId == request.auth.uid
+        && request.resource.data.calleeId is string && request.resource.data.calleeId != request.auth.uid
+        && request.resource.data.participants == [request.auth.uid, request.resource.data.calleeId]
+        && request.resource.data.video is bool && request.resource.data.status == 'ringing'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.offer == '' && request.resource.data.answer == ''
+        && directChat(request.resource.data) && notBlocked(request.auth.uid, request.resource.data.calleeId);
+      // Офер публикует только инициатор, один раз.
+      allow update: if member() && request.auth.uid == resource.data.callerId && openRing() && unblocked()
+        && resource.data.offer == '' && validSdp(request.resource.data.offer)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['offer']);
+      // Принять вызов может только получатель, пока вызов не истёк.
+      allow update: if member() && request.auth.uid == resource.data.calleeId && openRing() && unblocked()
+        && validSdp(resource.data.offer) && request.resource.data.status == 'accepted'
+        && request.resource.data.acceptedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','acceptedAt']);
+      allow update: if member() && request.auth.uid == resource.data.calleeId && resource.data.status == 'accepted' && unblocked()
+        && resource.data.answer == '' && validSdp(request.resource.data.answer)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer']);
+      allow update: if member() && request.auth.uid == resource.data.callerId && resource.data.status == 'accepted'
+        && validSdp(resource.data.answer) && !resource.data.keys().hasAny(['connectedAt'])
+        && request.resource.data.connectedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['connectedAt']);
+      // Терминальные статусы нельзя вернуть в состояние вызова.
+      allow update: if member() && resource.data.status in ['ringing','accepted']
+        && request.resource.data.endedAt == request.time
+        && request.resource.data.offer == '' && request.resource.data.answer == ''
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','endedAt','offer','answer'])
+        && (request.resource.data.status in ['ended','failed']
+          || (resource.data.status == 'ringing' && request.resource.data.status == 'declined' && request.auth.uid == resource.data.calleeId)
+          || (resource.data.status == 'ringing' && request.resource.data.status == 'missed' && request.auth.uid == resource.data.callerId));
+      allow delete: if false;
+    }
+
+    match /chats/{chatId} {
+      allow get: if signedIn() && (resource == null || request.auth.uid in resource.data.participants);
+      allow list: if signedIn() && request.auth.uid in resource.data.participants;
+      allow create: if signedIn()
+        && request.resource.data.lastMessage == '' && request.resource.data.updatedAt == request.time
+        && ((request.resource.data.keys().hasOnly(['participants','title','lastMessage','updatedAt'])
+          && ((chatId == 'saved_' + request.auth.uid && request.resource.data.participants == [request.auth.uid]
+            && profileExists(request.auth.uid) && request.resource.data.get('title','') == '')
+          || (!chatId.matches('^saved_.*') && validMembers(request.resource.data.participants)
+            && request.resource.data.participants.size() == 2 && request.resource.data.get('title','') == ''
+            && notBlocked(request.resource.data.participants[0], request.resource.data.participants[1]))))
+          || (!chatId.matches('^saved_.*') && request.resource.data.keys().hasOnly(['participants','title','lastMessage','updatedAt','ownerId','adminIds'])
+            && validMembers(request.resource.data.participants) && request.resource.data.participants.size() >= 3
+            && request.resource.data.ownerId == request.auth.uid && request.resource.data.adminIds == []
+            && validGroup(request.resource.data)));
+      // Владелец неизменяем; администраторы назначаются только владельцем.
+      allow update: if isAdmin(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title','groupBio','groupAvatar','allowText','allowPhotos','allowVoice','allowPins','allowInvites'])
+        && validGroup(request.resource.data);
+      allow update: if isOwner(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['adminIds'])
+        && validGroup(request.resource.data);
+      // Состав: администратор может добавлять/исключать обычных участников.
+      // Приглашения обычными участниками только добавляют новых людей.
+      allow update: if signedIn() && isGroup(resource.data) && request.auth.uid in resource.data.participants
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participants'])
+        && validGroupMembers(request.resource.data.participants) && validGroup(request.resource.data)
+        && (isAdmin(resource.data) || (resource.data.get('allowInvites',false)
+          && request.resource.data.participants.hasAll(resource.data.participants)));
+      // Обновление превью чата.
+      allow update: if signedIn() && request.auth.uid in resource.data.participants
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage','updatedAt','lastMessageId'])
+        && request.resource.data.lastMessage is string && request.resource.data.lastMessage.size() <= 4000
+        && request.resource.data.get('lastMessageId','') is string
+        && request.resource.data.get('lastMessageId','').size() <= 128
+        && request.resource.data.updatedAt == request.time;
+      // Совместимость со старым одиночным закрепом.
+      allow update: if canPin(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinnedMessageId'])
+        && request.resource.data.pinnedMessageId is string
+        && request.resource.data.pinnedMessageId.size() <= 128
+        && (request.resource.data.pinnedMessageId == '' ||
+          exists(/databases/$(database)/documents/chats/$(chatId)/messages/$(request.resource.data.pinnedMessageId)));
+      allow delete: if false;
+      // Общий список закрепов. Идентификатор совпадает с существующим сообщением.
+      match /pins/{messageId} {
+        allow read: if isChatMember(chatId);
+        allow create, update: if canPin(get(/databases/$(database)/documents/chats/$(chatId)).data)
+          && request.resource.data.keys().hasOnly(['createdAt'])
+          && request.resource.data.createdAt == request.time
+          && exists(/databases/$(database)/documents/chats/$(chatId)/messages/$(messageId));
+        allow delete: if canPin(get(/databases/$(database)/documents/chats/$(chatId)).data)
+          || (isChatMember(chatId) && !existsAfter(/databases/$(database)/documents/chats/$(chatId)/messages/$(messageId)));
+      }
+      match /messages/{messageId} {
+        allow read: if isChatMember(chatId);
+        allow create: if signedIn() && canSend(chatId, request.resource.data.get('kind','text')) && validMessage(request.resource.data, messageId);
+        allow update: if isChatMember(chatId) && request.auth.uid == resource.data.senderId
+          && resource.data.get('kind','text') == 'text'
+          && (!isGroup(get(/databases/$(database)/documents/chats/$(chatId)).data) || canSend(chatId, 'text'))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text','edited'])
+          && validText(request.resource.data.text)
+          && request.resource.data.get('edited',false) is bool;
+        // Обложка старого видео добавляется только его автором, один раз.
+        allow update: if isChatMember(chatId) && request.auth.uid == resource.data.senderId
+          && !resource.data.keys().hasAny(['thumbnail'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['thumbnail'])
+          && validThumbnail(request.resource.data);
+        allow update: if isChatMember(chatId) && request.auth.uid != resource.data.senderId
+          && !isGroup(get(/databases/$(database)/documents/chats/$(chatId)).data)
+          && get(/databases/$(database)/documents/chats/$(chatId)).data.participants.size() == 2
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+          && request.resource.data.read == true;
+        allow delete: if isChatMember(chatId) && (request.auth.uid == resource.data.senderId
+          || isAdmin(get(/databases/$(database)/documents/chats/$(chatId)).data));
+        match /chunks/{partId} {
+          function messagePath() { return /databases/$(database)/documents/chats/$(chatId)/messages/$(messageId); }
+          allow get: if isChatMember(chatId) && exists(messagePath());
+          allow list: if false;
+          allow create: if signedIn() && !exists(messagePath())
+            && getAfter(messagePath()).data.senderId == request.auth.uid
+            && getAfter(messagePath()).data.createdAt == request.time
+            && getAfter(messagePath()).data.kind in ['file','video','circle']
+            && validChunk(request.resource.data, getAfter(messagePath()).data, partId);
+          allow update: if false;
+          allow delete: if isChatMember(chatId) && !existsAfter(messagePath())
+            && (get(messagePath()).data.senderId == request.auth.uid || isAdmin(get(/databases/$(database)/documents/chats/$(chatId)).data));
+        }
+      }
+    }
+  }
+}
